@@ -1,0 +1,14 @@
+providers = ["go"]
+
+[phases.install]
+cmds = ["GOTOOLCHAIN=go1.26.12 go mod download"]
+
+[phases.build]
+cmds = ["CGO_ENABLED=0 GOTOOLCHAIN=go1.26.12 go build -trimpath -o out ."]
+
+[start]
+cmd = "./out"
+
+
+
+
