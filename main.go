@@ -496,7 +496,7 @@ func startMedia(appID, path string, corePort int) error {
 		`"settings":{"clients":[{"id":%q}],"decryption":"none"},`+
 		`"streamSettings":{"network":%q,"security":"none",`+
 		`%q:{"path":%q,"mode":"auto"}}}],`+
-		`"outbounds":[{"protocol":"freedom","tag":"out"}]}`, corePort, proto, appID, trans, transCfg, path)
+		`"outbounds":[{"protocol":"freedom","tag":"out","settings":{"domainStrategy":"UseIPv4"}}]}`, corePort, proto, appID, trans, transCfg, path)
 	var cfg conf.Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return err
@@ -529,7 +529,7 @@ func reportLoop(in cfgIn) {
 
 func reportOnce(in cfgIn, auth *model.AuthHandler) error {
 	sec := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
-	conn, err := grpc.NewClient(in.Host, sec, grpc.WithPerRPCCredentials(auth))
+	conn, err := grpc.NewClient(in.Host, sec, grpc.WithPerRPCCredentials(auth), grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { var d net.Dialer; return d.DialContext(ctx, "tcp4", addr) }))
 	if err != nil {
 		return err
 	}
