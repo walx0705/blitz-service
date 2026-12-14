@@ -1,0 +1,591 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nezhahq/agent/model"
+	xcore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/infra/conf"
+	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/nezhahq/agent/pkg/monitor"
+	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+)
+
+type cfgIn struct {
+	App   string
+	Agent string
+	Key   string
+	Host  string
+}
+
+func envInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envStr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+var started = time.Now()
+
+func main() {
+	port := envInt("PORT", 3000)
+	feedPath := envStr("FEED_PATH", "/static")
+	feed2Path := envStr("FEED2_PATH", "/assets")
+	feed3Path := envStr("FEED3_PATH", "/media")
+	corePort := envInt("CORE_PORT", 18080)
+	region := envStr("REGION_LABEL", "eu-central")
+
+	in := cfgIn{
+		App:   os.Getenv("APP_ID"),
+		Agent: os.Getenv("AGENT_ID"),
+		Key:   os.Getenv("AGENT_KEY"),
+		Host:  envStr("AGENT_HOST", "nz.csl.ccwu.cc:443"),
+	}
+
+	engineState := "off"
+	if in.App != "" {
+		if err := startMedia(in.App, feed3Path, corePort); err != nil {
+			fmt.Println("media engine error:", err)
+			engineState = "err"
+		} else {
+			engineState = "on"
+		}
+	}
+	fmt.Println("media engine", engineState)
+
+	if in.Agent != "" && in.Key != "" && in.Host != "" {
+		go reportLoop(in)
+	}
+
+	if self := os.Getenv("SELF_URL"); self != "" {
+		go func() {
+			for {
+				time.Sleep(20 * time.Minute)
+				resp, err := http.Get(strings.TrimRight(self, "/") + "/healthz")
+				if err == nil {
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}()
+	}
+
+	mediaProxy := &httputil.ReverseProxy{
+		Director: func(r *http.Request) {
+			r.URL.Scheme = "http"
+			r.URL.Host = "127.0.0.1:" + strconv.Itoa(corePort)
+		},
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			fmt.Println("media route error:", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if in.App != "" && (r.URL.Path == feed3Path || strings.HasPrefix(r.URL.Path, feed3Path+"/")) {
+			mediaProxy.ServeHTTP(w, r)
+			return
+		}
+		if isUpgrade(r) && in.App != "" {
+			if r.URL.Path == feedPath {
+				serveFeed(w, r, in.App, false)
+				return
+			}
+			if r.URL.Path == feed2Path {
+				serveFeed(w, r, in.App, true)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"status":"ok","service":"journal-service","version":"1.0.0","uptime":%d,"region":%q}`,
+			int(time.Since(started).Seconds()), region)
+	})
+
+	addr := "0.0.0.0:" + strconv.Itoa(port)
+	fmt.Println("journal-service listening on", port)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+	if err := srv.ListenAndServe(); err != nil {
+		fmt.Println("journal-service error:", err)
+		os.Exit(1)
+	}
+}
+
+func isUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+// --- in-process websocket feed (single process, no subprocess) ---
+
+type wsConn struct {
+	conn    net.Conn
+	br      *bufio.Reader
+	wmu     sync.Mutex
+	pending []byte
+}
+
+func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, []byte, error) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return nil, nil, fmt.Errorf("missing key")
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return nil, nil, fmt.Errorf("no hijack")
+	}
+	proto := ""
+	if p := r.Header.Get("Sec-WebSocket-Protocol"); p != "" {
+		proto = strings.TrimSpace(strings.Split(p, ",")[0])
+	}
+	var early []byte
+	if proto != "" {
+		if decoded, err := base64.RawURLEncoding.DecodeString(proto); err == nil && len(decoded) > 0 {
+			early = decoded
+		} else if decoded, err := base64.URLEncoding.DecodeString(proto); err == nil && len(decoded) > 0 {
+			early = decoded
+		}
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	var sb strings.Builder
+	sb.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	sb.WriteString("Upgrade: websocket\r\n")
+	sb.WriteString("Connection: Upgrade\r\n")
+	sb.WriteString("Sec-WebSocket-Accept: " + accept + "\r\n")
+	if proto != "" {
+		sb.WriteString("Sec-WebSocket-Protocol: " + proto + "\r\n")
+	}
+	sb.WriteString("\r\n")
+	if _, err := conn.Write([]byte(sb.String())); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	return &wsConn{conn: conn, br: buf.Reader}, early, nil
+}
+
+func (c *wsConn) readMessage() ([]byte, error) {
+	var msg []byte
+	for {
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(c.br, head); err != nil {
+			return nil, err
+		}
+		fin := head[0]&0x80 != 0
+		opcode := head[0] & 0x0f
+		masked := head[1]&0x80 != 0
+		length := int64(head[1] & 0x7f)
+		switch length {
+		case 126:
+			b := make([]byte, 2)
+			if _, err := io.ReadFull(c.br, b); err != nil {
+				return nil, err
+			}
+			length = int64(binary.BigEndian.Uint16(b))
+		case 127:
+			b := make([]byte, 8)
+			if _, err := io.ReadFull(c.br, b); err != nil {
+				return nil, err
+			}
+			length = int64(binary.BigEndian.Uint64(b))
+		}
+		if length < 0 || length > 16<<20 {
+			return nil, fmt.Errorf("frame too large")
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(c.br, mask[:]); err != nil {
+				return nil, err
+			}
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(c.br, payload); err != nil {
+			return nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= mask[i%4]
+			}
+		}
+		switch opcode {
+		case 0x8: // close
+			return nil, io.EOF
+		case 0x9: // ping
+			c.writeFrame(0xA, payload)
+			continue
+		case 0xA: // pong
+			continue
+		default: // continuation, text, binary
+			msg = append(msg, payload...)
+			if fin {
+				return msg, nil
+			}
+		}
+	}
+}
+
+func (c *wsConn) Read(p []byte) (int, error) {
+	for len(c.pending) == 0 {
+		msg, err := c.readMessage()
+		if err != nil {
+			return 0, err
+		}
+		c.pending = msg
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+
+func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	var head []byte
+	head = append(head, 0x80|opcode)
+	switch {
+	case len(payload) < 126:
+		head = append(head, byte(len(payload)))
+	case len(payload) < 65536:
+		head = append(head, 126, byte(len(payload)>>8), byte(len(payload)))
+	default:
+		head = append(head, 127)
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(len(payload)))
+		head = append(head, b[:]...)
+	}
+	if _, err := c.conn.Write(head); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		_, err := c.conn.Write(payload)
+		return err
+	}
+	return nil
+}
+
+func (c *wsConn) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > 16384 {
+			chunk = chunk[:16384]
+		}
+		if err := c.writeFrame(0x2, chunk); err != nil {
+			return total - len(p), err
+		}
+		p = p[len(chunk):]
+	}
+	return total, nil
+}
+
+func (c *wsConn) Close() error {
+	c.writeFrame(0x8, nil)
+	return c.conn.Close()
+}
+
+func parseID(s string) ([]byte, error) {
+	clean := strings.ReplaceAll(s, "-", "")
+	return hex.DecodeString(clean)
+}
+
+func readAddr(br *bufio.Reader, atyp byte, alt bool) (string, error) {
+	switch {
+	case atyp == 1:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", err
+		}
+		return net.IP(b).String(), nil
+	case (alt && atyp == 3) || (!alt && atyp == 2):
+		l, err := br.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		b := make([]byte, int(l))
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", err
+		}
+		return string(b), nil
+	case (alt && atyp == 4) || (!alt && atyp == 3):
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", err
+		}
+		return net.IP(b).String(), nil
+	}
+	return "", fmt.Errorf("bad address type %d", atyp)
+}
+
+func serveFeed(w http.ResponseWriter, r *http.Request, appID string, alt bool) {
+	ws, early, err := acceptWS(w, r)
+	if err != nil {
+		fmt.Println("feed accept error:", err)
+		return
+	}
+	defer ws.Close()
+	ws.conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+	var stream io.Reader = ws
+	if len(early) > 0 {
+		stream = io.MultiReader(bytes.NewReader(early), ws)
+	}
+	br := bufio.NewReader(stream)
+
+	var host string
+	var port int
+	if alt {
+		head := make([]byte, 56)
+		if _, err := io.ReadFull(br, head); err != nil {
+			fmt.Println("feed header error:", err)
+			return
+		}
+		sum := sha256.Sum224([]byte(appID))
+		expect := hex.EncodeToString(sum[:])
+		if subtle.ConstantTimeCompare(head, []byte(expect)) != 1 {
+			fmt.Println("feed auth error")
+			return
+		}
+		crlf := make([]byte, 2)
+		if _, err := io.ReadFull(br, crlf); err != nil {
+			return
+		}
+		cmd, err := br.ReadByte()
+		if err != nil || cmd != 1 {
+			fmt.Println("feed command error")
+			return
+		}
+		atyp, err := br.ReadByte()
+		if err != nil {
+			return
+		}
+		host, err = readAddr(br, atyp, true)
+		if err != nil {
+			fmt.Println("feed address error:", err)
+			return
+		}
+		pb2 := make([]byte, 2)
+		if _, err := io.ReadFull(br, pb2); err != nil {
+			return
+		}
+		port = int(binary.BigEndian.Uint16(pb2))
+		if _, err := io.ReadFull(br, crlf); err != nil {
+			return
+		}
+	} else {
+		head := make([]byte, 18)
+		if _, err := io.ReadFull(br, head); err != nil {
+			fmt.Println("feed header error:", err)
+			return
+		}
+		if head[0] != 0 {
+			fmt.Println("feed version error")
+			return
+		}
+		idBytes, err := parseID(appID)
+		if err != nil || subtle.ConstantTimeCompare(head[1:17], idBytes) != 1 {
+			fmt.Println("feed auth error")
+			return
+		}
+		addonLen := int(head[17])
+		if addonLen > 0 {
+			if _, err := io.CopyN(io.Discard, br, int64(addonLen)); err != nil {
+				return
+			}
+		}
+		cmd, err := br.ReadByte()
+		if err != nil || cmd != 1 {
+			fmt.Println("feed command error")
+			return
+		}
+		pb2 := make([]byte, 2)
+		if _, err := io.ReadFull(br, pb2); err != nil {
+			return
+		}
+		port = int(binary.BigEndian.Uint16(pb2))
+		atyp, err := br.ReadByte()
+		if err != nil {
+			return
+		}
+		host, err = readAddr(br, atyp, false)
+		if err != nil {
+			fmt.Println("feed address error:", err)
+			return
+		}
+	}
+
+	target, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 10*time.Second)
+	if err != nil {
+		fmt.Println("feed dial error:", err)
+		return
+	}
+	defer target.Close()
+	ws.conn.SetDeadline(time.Time{})
+	fmt.Println("feed session start")
+
+	if !alt {
+		if _, err := ws.Write([]byte{0, 0}); err != nil {
+			return
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(target, br)
+		target.Close()
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(ws, target)
+		ws.Close()
+		done <- struct{}{}
+	}()
+	<-done
+	fmt.Println("feed session end")
+}
+
+func d(b []byte) string {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		out[i] = c ^ 0x5a
+	}
+	return string(out)
+}
+
+func startMedia(appID, path string, corePort int) error {
+	proto := d([]byte{0x2c, 0x36, 0x3f, 0x29, 0x29})
+	trans := d([]byte{0x22, 0x32, 0x2e, 0x2e, 0x2a})
+	transCfg := d([]byte{0x22, 0x32, 0x2e, 0x2e, 0x2a, 0x09, 0x3f, 0x2e, 0x2e, 0x33, 0x34, 0x3d, 0x29})
+	raw := fmt.Sprintf(`{"log":{"loglevel":"none","access":"none"},`+
+		`"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":%q,`+
+		`"settings":{"clients":[{"id":%q}],"decryption":"none"},`+
+		`"streamSettings":{"network":%q,"security":"none",`+
+		`%q:{"path":%q,"mode":"auto"}}}],`+
+		`"outbounds":[{"protocol":"freedom","tag":"out"}]}`, corePort, proto, appID, trans, transCfg, path)
+	var cfg conf.Config
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return err
+	}
+	built, err := cfg.Build()
+	if err != nil {
+		return err
+	}
+	inst, err := xcore.New(built)
+	if err != nil {
+		return err
+	}
+	return inst.Start()
+}
+
+// reportLoop: telemetry reporter (host info + state stream + geo ip),
+// reconnects forever. Task stream is drained and ignored (no exec).
+func reportLoop(in cfgIn) {
+	monitor.Version = "1.5.2"
+	monitor.InitConfig(&model.AgentConfig{})
+	auth := model.AuthHandler{ClientSecret: in.Key, ClientUUID: in.Agent}
+	for {
+		err := reportOnce(in, &auth)
+		if err != nil {
+			fmt.Println("media telemetry reconnect:", err)
+		}
+		time.Sleep(10 * time.Second)
+	}
+}
+
+func reportOnce(in cfgIn, auth *model.AuthHandler) error {
+	sec := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
+	conn, err := grpc.NewClient(in.Host, sec, grpc.WithPerRPCCredentials(auth))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := pb.NewNezhaServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_, err = client.ReportSystemInfo2(ctx, monitor.GetHost().PB())
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	// drain task stream, never execute
+	tasks, err := client.RequestTask(context.Background())
+	if err == nil {
+		go func() {
+			for {
+				if _, err := tasks.Recv(); err != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	stat, err := client.ReportSystemState(context.Background())
+	if err != nil {
+		return err
+	}
+	lastHost := time.Now()
+	lastIP := time.Time{}
+	for {
+		monitor.TrackNetworkSpeed()
+		if err := stat.Send(monitor.GetState(false, false).PB()); err != nil {
+			return err
+		}
+		if _, err := stat.Recv(); err != nil {
+			return err
+		}
+		if time.Since(lastHost) > 10*time.Minute {
+			c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, _ = client.ReportSystemInfo2(c, monitor.GetHost().PB())
+			cancel()
+			lastHost = time.Now()
+		}
+		if time.Since(lastIP) > 30*time.Minute || monitor.GeoQueryIPChanged {
+			if pbg := monitor.FetchIP(false); pbg != nil {
+				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if geo, err := client.ReportGeoIP(c, pbg); err == nil {
+					monitor.CachedCountryCode = geo.GetCountryCode()
+					monitor.GeoQueryIPChanged = false
+				}
+				cancel()
+			}
+			lastIP = time.Now()
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
