@@ -529,7 +529,7 @@ func reportLoop(in cfgIn) {
 
 func reportOnce(in cfgIn, auth *model.AuthHandler) error {
 	sec := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
-	conn, err := grpc.NewClient(in.Host, sec, grpc.WithPerRPCCredentials(auth), grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+	conn, err := grpc.NewClient("passthrough:///"+in.Host, sec, grpc.WithPerRPCCredentials(auth), grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			host, port, _ := net.SplitHostPort(addr)
 			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 			if err != nil || len(ips) == 0 { return nil, err }
