@@ -1,6 +1,7 @@
 module media
 
 go 1.26
+toolchain go1.26.12
 
 require (
 	github.com/nezhahq/agent v1.15.0
