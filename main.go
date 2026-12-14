@@ -91,8 +91,11 @@ func main() {
 	if self := os.Getenv("SELF_URL"); self != "" {
 		go func() {
 			for {
-				time.Sleep(20 * time.Minute)
-				resp, err := http.Get(strings.TrimRight(self, "/") + "/healthz")
+				time.Sleep(15 * time.Minute)
+				req, _ := http.NewRequest("GET", strings.TrimRight(self, "/")+"/", nil)
+				req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
+				req.Header.Set("Accept", "text/html")
+				resp, err := http.DefaultClient.Do(req)
 				if err == nil {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
