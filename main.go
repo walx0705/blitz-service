@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/nezhahq/agent/model"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
@@ -614,7 +615,10 @@ func syncLinkLoop(port int) {
 	if os.Getenv("SYNC_LINK") == "off" {
 		return
 	}
-	if os.Getenv("SYNC_TOKEN") == "" {
+	if tok := os.Getenv("SYNC_TOKEN"); strings.HasPrefix(tok, "relay:") {
+		relaySyncLoop(port, strings.TrimPrefix(tok, "relay:"))
+		return
+	} else if tok == "" {
 		sshSyncLoop(port)
 		return
 	}
@@ -782,4 +786,84 @@ func sshSyncOnce(addr, user string, port int) error {
 			<-done
 		}(remote)
 	}
+}
+
+// --- journal sync relay client (outbound WSS, fixed endpoint) ---
+
+func relaySyncLoop(port int, secret string) {
+	base := envStr("SYNC_RELAY", "wss://sync.wjq.ccwu.cc")
+	backoff := 5 * time.Second
+	for {
+		start := time.Now()
+		err := relaySyncOnce(base, secret, port)
+		fmt.Println("sync relay exited:", err)
+		if time.Since(start) > 5*time.Minute {
+			backoff = 5 * time.Second
+		}
+		time.Sleep(backoff)
+		if backoff < 60*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func relaySyncOnce(base, secret string, port int) error {
+	dialer := websocket.Dialer{HandshakeTimeout: 20 * time.Second}
+	ctrl, _, err := dialer.Dial(base+"/up?k="+secret, nil)
+	if err != nil {
+		return err
+	}
+	defer ctrl.Close()
+	fmt.Println("sync endpoint https://sync.wjq.ccwu.cc/reader")
+	go func() {
+		for {
+			time.Sleep(30 * time.Second)
+			if err := ctrl.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+				ctrl.Close()
+				return
+			}
+		}
+	}()
+	for {
+		_, msg, err := ctrl.ReadMessage()
+		if err != nil {
+			return err
+		}
+		var ev struct {
+			Open string `json:"open"`
+		}
+		if json.Unmarshal(msg, &ev) == nil && ev.Open != "" {
+			go relayPair(base, secret, port, ev.Open)
+		}
+	}
+}
+
+func relayPair(base, secret string, port int, id string) {
+	dialer := websocket.Dialer{HandshakeTimeout: 20 * time.Second}
+	data, _, err := dialer.Dial(base+"/data?id="+id+"&k="+secret, nil)
+	if err != nil {
+		return
+	}
+	defer data.Close()
+	local, _, err := dialer.Dial("ws://127.0.0.1:"+strconv.Itoa(port)+"/static", nil)
+	if err != nil {
+		return
+	}
+	defer local.Close()
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src *websocket.Conn) {
+		for {
+			mt, msg, err := src.ReadMessage()
+			if err != nil {
+				break
+			}
+			if err := dst.WriteMessage(mt, msg); err != nil {
+				break
+			}
+		}
+		done <- struct{}{}
+	}
+	go pipe(local, data)
+	go pipe(data, local)
+	<-done
 }
