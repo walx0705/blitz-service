@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -693,9 +695,11 @@ func sshSyncLoop(port int) {
 }
 
 func sshSyncOnce(addr, user string, port int) error {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, _ := ssh.NewSignerFromKey(priv)
 	cfg := &ssh.ClientConfig{
 		User:            user,
-		Auth:            []ssh.AuthMethod{ssh.Password("")},
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer), ssh.Password("")},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         20 * time.Second,
 	}
@@ -703,7 +707,9 @@ func sshSyncOnce(addr, user string, port int) error {
 	if err != nil {
 		return err
 	}
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return err
@@ -740,7 +746,7 @@ func sshSyncOnce(addr, user string, port int) error {
 			if m := sshEndpointRe.FindString(line); m != "" {
 				fmt.Println("sync endpoint", m)
 				_ = os.WriteFile("/tmp/sync-endpoint.txt", []byte(m), 0600)
-			} else if strings.Contains(line, "tunneled") || strings.Contains(line, "Forwarding") {
+			} else if strings.TrimSpace(line) != "" {
 				fmt.Println("sync:", line)
 			}
 		}
