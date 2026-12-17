@@ -641,6 +641,11 @@ func syncLinkLoop(port int) {
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			if os.Getenv("SYNC_DEBUG") == "1" || strings.Contains(line, "ERR") ||
+				strings.Contains(line, "failed") || strings.Contains(line, "Unable") ||
+				strings.Contains(line, "Registered tunnel connection") {
+				fmt.Println("sync:", line)
+			}
 			if m := syncEndpointRe.FindString(line); m != "" {
 				fmt.Println("sync endpoint", m)
 				_ = os.WriteFile("/tmp/sync-endpoint.txt", []byte(m), 0600)
