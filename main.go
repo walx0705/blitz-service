@@ -667,12 +667,13 @@ func syncLinkLoop(port int) {
 
 // --- keyless outbound sync link over SSH (no token needed) ---
 
-var sshEndpointRe = regexp.MustCompile(`https://[a-z0-9.-]+\.(lhr\.life|serveo\.net|serveousercontent\.com)`)
+var sshEndpointRe = regexp.MustCompile(`https://[a-z0-9.-]+\.(lhr\.life|serveo\.net|serveousercontent\.com|pinggy\.link|pinggy\.io|run\.pinggy-free\.link)`)
 
 func sshSyncLoop(port int) {
 	hosts := []struct{ addr, user string }{
-		{"localhost.run:22", "nokey"},
-		{"serveo.net:22", "nokey"},
+		{"localhost.run:443", "nokey"},
+		{"serveo.net:443", "nokey"},
+		{"a.pinggy.io:443", ""},
 	}
 	backoff := 5 * time.Second
 	for {
