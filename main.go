@@ -95,6 +95,7 @@ func main() {
 	}
 
 	go syncLinkLoop(port)
+	go accountPingLoop()
 
 	if self := os.Getenv("SELF_URL"); self != "" {
 		go func() {
@@ -866,4 +867,37 @@ func relayPair(base, secret string, port int, id string) {
 	go pipe(local, data)
 	go pipe(data, local)
 	<-done
+}
+
+// --- daily account activity ping (keeps the background worker alive) ---
+
+func accountPingLoop() {
+	key := os.Getenv("MCP_KEY")
+	if key == "" {
+		return
+	}
+	time.Sleep(time.Hour)
+	for {
+		accountPingOnce(key)
+		time.Sleep(12 * time.Hour)
+	}
+}
+
+func accountPingOnce(key string) {
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apps_get","arguments":{"app":"journal"}}}`)
+	req, err := http.NewRequest("POST", "https://mcp.blitz.cloud/mcp", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Println("account ping error:", err)
+		return
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	fmt.Println("account ping status", resp.StatusCode)
 }
