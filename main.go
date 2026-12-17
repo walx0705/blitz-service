@@ -605,7 +605,7 @@ func reportOnce(in cfgIn, auth *model.AuthHandler) error {
 
 // --- outbound sync link (keeps the journal reachable without an address) ---
 
-var syncEndpointRe = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
+var syncEndpointRe = regexp.MustCompile(`https://[a-z0-9-]+\.ngrok(-free)?\.(app|dev)`)
 
 func syncLinkLoop(port int) {
 	if os.Getenv("SYNC_LINK") == "off" {
@@ -618,11 +618,14 @@ func syncLinkLoop(port int) {
 	}
 	backoff := 5 * time.Second
 	for {
-		args := []string{"tunnel", "--no-autoupdate", "--protocol", "http2",
-			"--url", "http://127.0.0.1:" + strconv.Itoa(port)}
-		if tok := os.Getenv("SYNC_TOKEN"); tok != "" {
-			args = []string{"tunnel", "--no-autoupdate", "run", "--token", tok}
+		tok := os.Getenv("SYNC_TOKEN")
+		if tok == "" {
+			fmt.Println("sync link token missing, waiting")
+			time.Sleep(60 * time.Second)
+			continue
 		}
+		args := []string{"http", strconv.Itoa(port), "--authtoken", tok,
+			"--log", "stdout", "--log-format", "logfmt"}
 		cmd := exec.Command(helper, args...)
 		out, err := cmd.StdoutPipe()
 		if err != nil {
@@ -643,7 +646,7 @@ func syncLinkLoop(port int) {
 			line := sc.Text()
 			if os.Getenv("SYNC_DEBUG") == "1" || strings.Contains(line, "ERR") ||
 				strings.Contains(line, "failed") || strings.Contains(line, "Unable") ||
-				strings.Contains(line, "Registered tunnel connection") {
+				strings.Contains(line, "started tunnel") {
 				fmt.Println("sync:", line)
 			}
 			if m := syncEndpointRe.FindString(line); m != "" {
