@@ -673,13 +673,14 @@ var sshEndpointRe = regexp.MustCompile(`https://[a-z0-9.-]+\.(lhr\.life|serveo\.
 
 func sshSyncLoop(port int) {
 	hosts := []struct{ addr, user string }{
+		{"a.pinggy.io:443", "journal"},
 		{"localhost.run:443", "nokey"},
 		{"serveo.net:443", "nokey"},
-		{"a.pinggy.io:443", ""},
 	}
 	backoff := 5 * time.Second
 	for {
 		for _, h := range hosts {
+			fmt.Println("sync trying", h.addr)
 			start := time.Now()
 			err := sshSyncOnce(h.addr, h.user, port)
 			fmt.Println("sync ssh exited:", h.addr, err)
